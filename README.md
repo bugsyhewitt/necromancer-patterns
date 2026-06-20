@@ -1,14 +1,21 @@
 # necromancer-patterns
 
-Shared credential and secret detection patterns for the [necromancer suite](https://github.com/bugsyhewitt).
+Shared primitives for the [necromancer suite](https://github.com/bugsyhewitt):
+the credential/secret **detection** patterns, and the suite-wide
+**confirmation / validation gate**.
 
-This package is the **single source of truth** for the credential/secret-detection
-regex rules used across necromancer tools. Tools that need to recognise leaked
-AWS keys, Stripe keys, or generic high-entropy secrets depend on this library
-instead of maintaining their own pattern lists.
+1. **Detection patterns** — the **single source of truth** for the
+   credential/secret-detection regex rules used across necromancer tools. Tools
+   that need to recognise leaked AWS keys, Stripe keys, or generic high-entropy
+   secrets depend on this library instead of maintaining their own pattern lists.
+   The ruleset was originally developed inside
+   [`tombstone`](https://github.com/bugsyhewitt/tombstone) and extracted here so
+   the whole suite can converge on one tested implementation.
 
-The ruleset was originally developed inside [`tombstone`](https://github.com/bugsyhewitt/tombstone)
-and extracted here so the whole suite can converge on one tested implementation.
+2. **The confirmation gate** (`necromancer_patterns.confirm`, + a Go backend
+   under `go/`) — the framework that turns a `detected` finding into `confirmed`
+   (with **mandatory evidence**) or `not_vulnerable`. Detection is a commodity;
+   **confirmation is the moat.** See [Confirmation gate](#confirmation-gate-the-moat).
 
 ## Install
 
@@ -107,11 +114,193 @@ from necromancer_patterns import (
 )
 ```
 
+The confirmation framework is imported from the `confirm` subpackage (so
+detection-only consumers don't pull in its dependency):
+
+```python
+from necromancer_patterns.confirm import (
+    Gate, Confirmer, ConfirmResult,     # the framework
+    Finding, Confirmation,              # the (interim) finding model
+    Canaries, Collector,               # shared canary / OOB primitives
+    must_active, load_allowlist,       # the active gate + fail-closed scope
+    discover_confirmers,               # entry-point auto-discovery
+    TakeoverConfirmer, SecretConfirmer, LFIConfirmer,   # per-class strategies
+    SSTIConfirmer, SSRFConfirmer, SmugglingConfirmer, AuthBypassConfirmer,
+)
+```
+
+## Confirmation gate (the moat)
+
+`necromancer_patterns.confirm` is the suite-wide **confirmation / validation
+gate**. Every LLM/recon/scanner floods you with "potential" findings; the ones
+that get paid (or actioned) are the ones with *proof*. The gate makes
+confirmation a first-class `state` and requires **mandatory evidence** for
+anything marked `confirmed`.
+
+### The state machine
+
+```
+                 detect (heuristic fires)
+                         │
+                         ▼
+                    [ detected ]
+                         │  confirm() — active, gated, benign
+          ┌──────────────┼───────────────┐
+          ▼              ▼                ▼
+   effect observed   disproved      couldn't run
+   + evidence        (benign test     (network/scope/
+                      negative)        error)
+          ▼              ▼                ▼
+   [ confirmed ]   [ not_vulnerable ]  [ error ]
+   + evidence      (real negative;     (retryable;
+   + blast_radius   stops triage)       not a result)
+```
+
+* **`confirmed` requires evidence.** The gate will *downgrade* a confirm attempt
+  that produced no evidence back to `detected` rather than lie. This single guard
+  is the integrity of the whole gate.
+* **`not_vulnerable` is valuable** — it's the suite saying "we checked, it's a
+  false positive", which keeps the triage queue clean.
+* **`error` is retryable** and never counts as a result.
+
+### The `Confirmer` contract
+
+A tool implements a `Confirmer` for its finding-class; the framework enforces the
+invariants (evidence-mandatory, active-gating, allow-list, guardrails).
+
+```python
+from necromancer_patterns.confirm import Confirmer, ConfirmResult, Finding
+
+class MyConfirmer:                       # implements the Confirmer protocol
+    rule_prefix = "secret."              # dispatched on finding.rule prefix
+
+    async def confirm(self, f: Finding) -> ConfirmResult:
+        # benign / non-destructive / reversible / bounded / scoped / canary-tagged
+        ...
+        return ConfirmResult(
+            confirmed=True, method="credential_verify",
+            evidence="accepted as svc (AKIA…[len=20])",   # MANDATORY; secret redacted
+            blast_radius="s3:GetObject on 2 buckets",      # what it grants
+            reproduction="authenticate to aws-sts with the leaked credential",
+        )
+```
+
+Run it through the gate (active + scoped):
+
+```python
+from necromancer_patterns.confirm import Gate
+
+gate = Gate()
+gate.register(MyConfirmer())
+finding = await gate.run(finding, authorized=True, allowlist=["github.com/acme/*"])
+# finding.state is now "confirmed" / "not_vulnerable" / "error",
+# finding.confirmation carries method, evidence, reproduction, blast_radius.
+```
+
+### Per-class strategy registry
+
+Confirmation is class-specific (you confirm a takeover differently than a
+secret). The framework is shared; these are the class-specific proofs:
+
+| Finding class | Method | Evidence | Blast radius |
+|---|---|---|---|
+| `takeover.*` | `canary_claim` | canary reflected at the host | content control of the host |
+| `secret.*` | `credential_verify` | API accepted; identity returned (secret redacted) | enumerated permission set |
+| `lfi.*` | `file_read` | bounded first-N bytes of `/etc/passwd` | readable file surface |
+| `ssti.*` | `expr_eval` | `{{7*7}}` → `49` reflected | code-eval context |
+| `ssrf.*` | `oob_callback` | local collector hit with the canary | reachable internal surface |
+| `smuggling.*` | `desync_oracle` | benign timing/differential delta | request-queue poisoning scope |
+| `authbypass.*` | `benign_poc` | protected content returned without auth | accessible privileged surface |
+
+The per-class confirmers (`TakeoverConfirmer`, `SecretConfirmer`,
+`LFIConfirmer`, `SSTIConfirmer`, `SSRFConfirmer`, `SmugglingConfirmer`,
+`AuthBypassConfirmer`) ship the confirmation *contract* + guardrails and take the
+tool-specific network I/O as **injected async actions** — the action signatures
+*are* the per-class contract each tool fulfils. Deep exploitation lives in the
+tool, not in this shared library.
+
+### Safe-exploitation guardrails (enforced, not advisory)
+
+Every confirmation is: **idempotent** (run twice == once), **non-destructive**
+(read over write; never delete/overwrite/transfer), **reversible** (any planted
+artifact is removed and tracked so a failed cleanup is *loud*), **bounded**
+(first N bytes, one request — minimal proof), **scoped + authorized**
+(`must_active` + a fail-closed allow-list), **canary-tagged** (artifacts carry an
+`nmc-canary-` token so they're identifiable and removable), and **rate-limited**.
+A confirmer that can't meet these for a class **doesn't confirm that class** — it
+leaves the finding `detected`. Better an honest `detected` than a destructive
+`confirmed`.
+
+### Shared canary / OOB primitives
+
+`Canaries` + a local-by-default `Collector` (promoted from ouija) are the shared
+mechanism for classes whose effect is observed out-of-band:
+
+```python
+from necromancer_patterns.confirm import Canaries, Collector
+
+with Collector() as collector:          # binds 127.0.0.1 on an ephemeral port
+    canaries = Canaries(collector)
+    canary = canaries.new()             # 64-bit token, "nmc-canary-<id>"
+    url = canary.oob_path(canaries.oob_url)   # plant this; local by default
+    ...                                 # trigger the SSRF/agentic effect
+    assert canaries.fired(canary, wait=1.0)   # callback arrived → confirmed
+```
+
+Confirmation OOB hits a **local** collector unless an authorized engagement
+explicitly opts into a public one — a confirm step never exfiltrates to a public
+endpoint by default.
+
+### `nmc-confirm` CLI
+
+The batch front end. It auto-discovers each tool's confirmer from the
+`necromancer.confirmers` entry-point group, so adding a tool needs no CLI change.
+
+```bash
+nmc-confirm findings.jsonl --authorized --allowlist scope.txt -o confirmed.jsonl
+```
+
+`--authorized` is a **hard gate**: without it the CLI exits non-zero before
+touching any finding. The allow-list is **fail-closed**: no `--allowlist` (or an
+empty one) means nothing is in scope, so every confirm is refused. Only
+`detected` findings are confirmed; `confirmed` / `not_vulnerable` / `error` are
+terminal for the run.
+
+A tool registers its confirmer in its own `pyproject.toml`:
+
+```toml
+[project.entry-points."necromancer.confirmers"]
+secret = "seance.confirm:SecretConfirmer"
+```
+
+### Go backend
+
+The same contract is available to the suite's Go tools (graverobber, possession)
+under `go/` — `github.com/bugsyhewitt/necromancer-patterns/go`, package
+`patterns`: the same `Confirmer`/`Gate`/`ConfirmResult`, the same D2 evidence
+invariant, the same fail-closed allow-list, built against the suite's MCP
+active-gate (`MustActive`).
+
+```bash
+cd go && go test ./...
+```
+
+> **Note on schema/MCP dependencies.** The confirmation framework writes into the
+> suite's canonical finding schema (Packet 03) and gates via the suite's MCP
+> active-gate (Packet 01). The Python sides of those packages were not yet built
+> when this shipped, so the framework carries a self-contained, schema-compatible
+> `Finding`/`Confirmation` model and a local `must_active` behind a documented
+> seam — see
+> [`necromancer_patterns/confirm/CONFIRMATION_NOTES.md`](./necromancer_patterns/confirm/CONFIRMATION_NOTES.md).
+
 ## Development
 
 ```bash
 pip install -e ".[dev]"
 pytest
+
+# Go backend
+cd go && go test ./...
 ```
 
 ## Attribution

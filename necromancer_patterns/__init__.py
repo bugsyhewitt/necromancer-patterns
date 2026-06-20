@@ -1,8 +1,19 @@
-"""necromancer-patterns — shared credential/secret-detection patterns.
+"""necromancer-patterns — shared primitives for the necromancer suite.
 
-Single source of truth for the credential-detection regex rules used across the
-necromancer suite. Re-exports the rule primitives and the high-level matching
-API so consumers can ``from necromancer_patterns import match, get_rules, Rule``.
+Two things live here:
+
+1. **Credential / secret-detection patterns** (the original library): the single
+   source of truth for the detection regex rules used across the suite. Re-exported
+   here, so ``from necromancer_patterns import match, get_rules, Rule`` works.
+
+2. **The confirmation / validation gate** (Packet 05), under
+   :mod:`necromancer_patterns.confirm`: the suite-wide gate that turns a
+   ``detected`` finding into ``confirmed`` (with mandatory evidence) or
+   ``not_vulnerable``, plus the shared canary / OOB primitives and the per-class
+   confirmation strategies. It is imported from the subpackage
+   (``from necromancer_patterns.confirm import Gate, Confirmer, ...``) rather than
+   eagerly here, so detection-only consumers do not pull in its ``pydantic`` /
+   ``httpx`` dependencies.
 """
 
 from __future__ import annotations
@@ -27,7 +38,7 @@ from .patterns import (
     shannon_entropy,
 )
 
-__version__ = "0.2.0"
+__version__ = "0.3.0"
 
 __all__ = [
     "Match",

@@ -4,20 +4,46 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "necromancer-patterns"
-version = "0.2.0"
-description = "Shared credential and secret detection patterns for the necromancer suite"
+version = "0.3.0"
+description = "Shared detection patterns and the confirmation/validation gate for the necromancer suite"
 readme = "README.md"
 requires-python = ">=3.13"
 license = { text = "MIT" }
 authors = [{ name = "Bugsy Hewitt" }]
-keywords = ["security", "credential-scanning", "secret-detection", "regex", "necromancer"]
-dependencies = []
+keywords = [
+  "security",
+  "credential-scanning",
+  "secret-detection",
+  "regex",
+  "necromancer",
+  "confirmation",
+  "validation",
+  "safe-exploitation",
+]
+# pydantic backs the (interim) Finding/Confirmation model the confirmation gate
+# reads/writes. The OOB collector uses only stdlib http.server, and the per-class
+# confirmers take injected I/O actions, so no HTTP client is required here.
+dependencies = ["pydantic>=2.5"]
 
 [project.optional-dependencies]
-dev = ["pytest>=8.0"]
+dev = ["pytest>=8.0", "pytest-asyncio>=0.23"]
 
 [project.urls]
 Homepage = "https://github.com/bugsyhewitt/necromancer-patterns"
+
+# The confirmation gate's batch front end (Packet 05 Appendix E). It auto-
+# discovers each tool's confirmer from the `necromancer.confirmers` entry-point
+# group, so adding a tool needs no change to this package.
+[project.scripts]
+nmc-confirm = "necromancer_patterns.confirm.cli:main"
+
+# Tools declare their per-class confirmer under this group in their own
+# pyproject.toml, e.g.:
+#   [project.entry-points."necromancer.confirmers"]
+#   secret = "seance.confirm:SecretConfirmer"
+# `necromancer_patterns.confirm.registry.discover_confirmers()` reads it.
+[project.entry-points."necromancer.confirmers"]
+# (no confirmers are registered by the shared library itself; tools register theirs)
 
 [tool.setuptools.packages.find]
 where = ["."]
@@ -25,3 +51,4 @@ include = ["necromancer_patterns*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+asyncio_mode = "auto"
